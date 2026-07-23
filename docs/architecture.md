@@ -124,6 +124,8 @@ unique (lot_id, wafer_id, process_date)
 | `PINECONE_INDEX_NAME` | Supabase Edge Function Secret 또는 서버 환경 변수 | Edge Functions |
 | `GEMINI_API_KEY` | Supabase Edge Function Secret | Edge Functions |
 | `GEMINI_MODEL` | 서버 환경 변수 | Edge Functions |
+| `GEMINI_EMBEDDING_MODEL` | 서버 환경 변수 | Edge Functions |
+| `GEMINI_EMBEDDING_DIMENSION` | 서버 환경 변수 | Edge Functions |
 
 React에서 사용할 수 있는 값은 공개 가능한 Supabase URL과 anon key로 제한한다. anon key는 RLS 정책과 함께 사용해야 하며, service role key를 대체하지 않는다.
 

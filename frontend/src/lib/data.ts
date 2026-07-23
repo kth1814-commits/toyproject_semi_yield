@@ -118,7 +118,7 @@ export async function getVectorJobs(): Promise<{ source: DataSource; data: Vecto
       .from("vector_sync_jobs")
       .select("id,document_id,job_type,status,pinecone_index_name,pinecone_namespace,chunk_count,processed_chunk_count,retry_count,last_error,started_at,finished_at,created_at")
       .order("created_at", { ascending: false })
-      .limit(100);
+      .limit(30);
 
     if (error) throw error;
     if ((data ?? []).length === 0 && enableMockFallback) {

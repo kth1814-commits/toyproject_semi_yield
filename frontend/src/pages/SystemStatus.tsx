@@ -1,10 +1,18 @@
 import { useEffect, useState } from "react";
 import { EmptyState, ErrorState, LoadingState } from "../components/StateViews";
-import { getMeasurements, getRiskResults, getVectorJobs, invokeOrMock, type DataSource } from "../lib/data";
+import {
+  getDocuments,
+  getMeasurements,
+  getRiskResults,
+  getVectorJobs,
+  invokeOrMock,
+  type DataSource,
+} from "../lib/data";
 import type { VectorSyncJob } from "../lib/types";
 
 export default function SystemStatus() {
   const [jobs, setJobs] = useState<VectorSyncJob[]>([]);
+  const [lotIdsByDocumentId, setLotIdsByDocumentId] = useState<Record<string, string>>({});
   const [source, setSource] = useState<DataSource>("mock");
   const [counts, setCounts] = useState({ measurements: 0, riskResults: 0 });
   const [loading, setLoading] = useState(true);
@@ -14,10 +22,24 @@ export default function SystemStatus() {
   const load = async () => {
     setLoading(true);
     setError(null);
+
     try {
-      const [jobResult, measurementResult, riskResult] = await Promise.all([getVectorJobs(), getMeasurements(), getRiskResults()]);
+      const [jobResult, documentResult, measurementResult, riskResult] = await Promise.all([
+        getVectorJobs(),
+        getDocuments(),
+        getMeasurements(),
+        getRiskResults(),
+      ]);
+
       setJobs(jobResult.data);
       setSource(jobResult.source);
+      setLotIdsByDocumentId(
+        Object.fromEntries(
+          documentResult.data
+            .map((document) => [document.id, typeof document.metadata?.lot_id === "string" ? document.metadata.lot_id : null] as const)
+            .filter((entry): entry is readonly [string, string] => Boolean(entry[1])),
+        ),
+      );
       setCounts({ measurements: measurementResult.data.length, riskResults: riskResult.data.length });
     } catch (nextError) {
       setError(nextError);
@@ -30,11 +52,11 @@ export default function SystemStatus() {
     void load();
   }, []);
 
-  const runAction = async (name: string, label: string) => {
+  const runAction = async (name: string, label: string, body: Record<string, unknown> = {}) => {
     setAction(label);
     setError(null);
     try {
-      await invokeOrMock(name, {}, { ok: true });
+      await invokeOrMock(name, body, { ok: true });
       await load();
     } catch (nextError) {
       setError(nextError);
@@ -64,13 +86,23 @@ export default function SystemStatus() {
 
       <div className="toolbar">
         <button className="secondary-button" onClick={() => runAction("fetch-wafer-data", "데이터 수집")} disabled={Boolean(action)}>
-          {action === "데이터 수집" ? "처리 중" : "데이터 수집 재처리"}
+          {action === "데이터 수집" ? "처리 중" : "데이터 수집 재실행"}
         </button>
         <button className="secondary-button" onClick={() => runAction("analyze-yield-risk", "위험 분석")} disabled={Boolean(action)}>
-          {action === "위험 분석" ? "처리 중" : "위험 분석 재처리"}
+          {action === "위험 분석" ? "처리 중" : "위험 분석 재실행"}
         </button>
-        <button className="secondary-button" onClick={() => runAction("sync-yield-vectors", "벡터 동기화")} disabled={Boolean(action)}>
-          {action === "벡터 동기화" ? "처리 중" : "벡터 동기화 재처리"}
+        <button
+          className="secondary-button"
+          onClick={() =>
+            runAction("sync-yield-vectors", "벡터 동기화", {
+              generate_lot_variants: true,
+              lot_count: 10,
+              lot_prefix: "LOT",
+            })
+          }
+          disabled={Boolean(action)}
+        >
+          {action === "벡터 동기화" ? "처리 중" : "벡터 10개 로트 동기화"}
         </button>
       </div>
 
@@ -86,7 +118,7 @@ export default function SystemStatus() {
               <thead>
                 <tr>
                   <th>상태</th>
-                  <th>문서 ID</th>
+                  <th>로트 ID</th>
                   <th>Namespace</th>
                   <th>Chunk</th>
                   <th>재시도</th>
@@ -98,7 +130,7 @@ export default function SystemStatus() {
                 {jobs.map((job) => (
                   <tr key={job.id}>
                     <td><span className={`job-status ${job.status}`}>{job.status}</span></td>
-                    <td>{job.document_id ?? "-"}</td>
+                    <td>{(job.document_id && lotIdsByDocumentId[job.document_id]) || job.document_id || "-"}</td>
                     <td>{job.pinecone_namespace ?? "-"}</td>
                     <td>{job.processed_chunk_count}/{job.chunk_count}</td>
                     <td>{job.retry_count}</td>

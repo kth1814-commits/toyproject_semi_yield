@@ -12,10 +12,50 @@ type YieldDocument = {
   indexed_at: string | null;
 };
 
+type IncomingYieldDocument = {
+  id?: string;
+  document_type: string;
+  title: string;
+  source_path?: string | null;
+  source_uri?: string | null;
+  content_hash?: string | null;
+  summary?: string | null;
+  metadata?: Record<string, unknown> | null;
+  pinecone_namespace?: string | null;
+};
+
 type PineconeVector = {
   id: string;
   values: number[];
   metadata: Record<string, unknown>;
+};
+
+type SyncDocument = YieldDocument & {
+  content_hash?: string | null;
+};
+
+type MeasurementRow = {
+  lot_id: string;
+  wafer_id: string;
+  measurement_date: string;
+  critical_dimension: number | null;
+  vth: number | null;
+  oxide_thickness: number | null;
+  yield_value: number | null;
+};
+
+type LotSummary = {
+  lot_id: string;
+  wafer_count: number;
+  avg_critical_dimension: number | null;
+  avg_vth: number | null;
+  avg_oxide_thickness: number | null;
+  avg_yield: number | null;
+  max_yield: number | null;
+  min_yield: number | null;
+  analysis_start: string | null;
+  analysis_end: string | null;
+  yield_grade: string;
 };
 
 const corsHeaders = {
@@ -109,18 +149,255 @@ function chunkText(text: string, maxChars = 1800, overlapChars = 180): string[] 
   return chunks;
 }
 
-async function embedText(text: string, taskType: "RETRIEVAL_DOCUMENT" | "RETRIEVAL_QUERY") {
+function getEmbeddingModelConfig() {
+  const model = Deno.env.get("GEMINI_EMBEDDING_MODEL") ?? "gemini-embedding-2";
+  const outputDimensionality = Number(Deno.env.get("GEMINI_EMBEDDING_DIMENSION") ?? "768");
+  return {
+    model,
+    outputDimensionality: Number.isFinite(outputDimensionality) && outputDimensionality > 0 ? Math.floor(outputDimensionality) : 768,
+  };
+}
+
+function compactMetadata(metadata: Record<string, unknown>) {
+  return Object.entries(metadata).reduce<Record<string, string | number | boolean | string[]>>((acc, [key, value]) => {
+    if (value === null || value === undefined) return acc;
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      acc[key] = value;
+      return acc;
+    }
+    if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+      acc[key] = value;
+      return acc;
+    }
+    acc[key] = JSON.stringify(value);
+    return acc;
+  }, {});
+}
+
+function getLotIds(count: number, prefix = "LOT") {
+  return Array.from({ length: count }, (_, index) => `${prefix}_${String(index + 1).padStart(4, "0")}`);
+}
+
+function shuffle<T>(values: T[]) {
+  const result = [...values];
+  for (let index = result.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [result[index], result[swapIndex]] = [result[swapIndex], result[index]];
+  }
+  return result;
+}
+
+function hashToUuid(input: string) {
+  let hashA = 0x811c9dc5;
+  let hashB = 0x811c9dc5;
+
+  for (let index = 0; index < input.length; index += 1) {
+    const code = input.charCodeAt(index);
+    hashA ^= code;
+    hashA = Math.imul(hashA, 0x01000193);
+    hashB = Math.imul(hashB ^ hashA, 0x01000193);
+  }
+
+  const toHex = (value: number) => (value >>> 0).toString(16).padStart(8, "0");
+  const raw = `${toHex(hashA)}${toHex(hashB)}${toHex(hashA ^ hashB)}${toHex((hashA + hashB) >>> 0)}`;
+  return `${raw.slice(0, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}-${raw.slice(16, 20)}-${raw.slice(20, 32)}`;
+}
+
+function getFileExtension(path: string | null) {
+  if (!path) return "";
+  const match = path.match(/(\.[^.\/\\]+)$/);
+  return match?.[1] ?? "";
+}
+
+function buildSyntheticLotDocument(document: SyncDocument, lotId: string, index: number): SyncDocument {
+  const suffix = `lot-${String(index + 1).padStart(4, "0")}`;
+  const normalizedTitle = document.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const basePath = document.source_path ?? (normalizedTitle || "document");
+  const ext = getFileExtension(basePath);
+  const stem = ext ? basePath.slice(0, -ext.length) : basePath;
+  const sourcePath = `${stem}-${suffix}${ext || ".md"}`;
+  const contentHash = `${document.content_hash ?? `content-${document.id}`}-${suffix}`;
+  const stableId = hashToUuid(`${document.id}:${lotId}:${suffix}`);
+  const metadata = {
+    ...(document.metadata ?? {}),
+    document_id: lotId,
+    lot_id: lotId,
+  };
+
+  return {
+    ...document,
+    id: stableId,
+    title: `${document.title} (${lotId})`,
+    source_path: sourcePath,
+    content_hash: contentHash,
+    summary: document.summary ? `${document.summary} [${lotId}]` : document.summary,
+    metadata,
+  };
+}
+
+function formatPercent(value: number | null, digits = 2) {
+  return value === null ? "N/A" : `${(value * 100).toFixed(digits)}%`;
+}
+
+function formatNumber(value: number | null, digits = 4) {
+  return value === null ? "N/A" : value.toFixed(digits);
+}
+
+function buildLotSummaries(rows: MeasurementRow[]): LotSummary[] {
+  const lotMap = new Map<string, {
+    waferIds: Set<string>;
+    dates: string[];
+    criticalDimensionValues: number[];
+    vthValues: number[];
+    oxideThicknessValues: number[];
+    yieldValues: number[];
+  }>();
+
+  for (const row of rows) {
+    if (!lotMap.has(row.lot_id)) {
+      lotMap.set(row.lot_id, {
+        waferIds: new Set<string>(),
+        dates: [],
+        criticalDimensionValues: [],
+        vthValues: [],
+        oxideThicknessValues: [],
+        yieldValues: [],
+      });
+    }
+
+    const bucket = lotMap.get(row.lot_id)!;
+    bucket.waferIds.add(row.wafer_id);
+    bucket.dates.push(row.measurement_date);
+    if (typeof row.critical_dimension === "number" && Number.isFinite(row.critical_dimension)) bucket.criticalDimensionValues.push(row.critical_dimension);
+    if (typeof row.vth === "number" && Number.isFinite(row.vth)) bucket.vthValues.push(row.vth);
+    if (typeof row.oxide_thickness === "number" && Number.isFinite(row.oxide_thickness)) bucket.oxideThicknessValues.push(row.oxide_thickness);
+    if (typeof row.yield_value === "number" && Number.isFinite(row.yield_value)) bucket.yieldValues.push(row.yield_value);
+  }
+
+  const average = (values: number[]) => values.length > 0 ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+
+  return [...lotMap.entries()].map(([lotId, bucket]) => {
+    const orderedDates = [...bucket.dates].sort();
+    const avgYield = average(bucket.yieldValues);
+    return {
+      lot_id: lotId,
+      wafer_count: bucket.waferIds.size,
+      avg_critical_dimension: average(bucket.criticalDimensionValues),
+      avg_vth: average(bucket.vthValues),
+      avg_oxide_thickness: average(bucket.oxideThicknessValues),
+      avg_yield: avgYield,
+      max_yield: bucket.yieldValues.length > 0 ? Math.max(...bucket.yieldValues) : null,
+      min_yield: bucket.yieldValues.length > 0 ? Math.min(...bucket.yieldValues) : null,
+      analysis_start: orderedDates[0] ?? null,
+      analysis_end: orderedDates.at(-1) ?? null,
+      yield_grade: avgYield === null ? "unknown" : avgYield >= 0.9 ? "high" : avgYield >= 0.75 ? "medium" : "low",
+    };
+  });
+}
+
+function buildLotSummaryDocument(document: SyncDocument, summary: LotSummary, index: number): SyncDocument {
+  const suffix = summary.lot_id.toLowerCase();
+  const normalizedTitle = document.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  const basePath = document.source_path ?? (normalizedTitle || "document");
+  const ext = getFileExtension(basePath);
+  const stem = ext ? basePath.slice(0, -ext.length) : basePath;
+  const sourcePath = `${stem}-${suffix}${ext || ".md"}`;
+  const contentHash = `${document.content_hash ?? `content-${document.id}`}-${suffix}-${formatNumber(summary.avg_yield, 6)}-${formatNumber(summary.avg_critical_dimension, 6)}`;
+  const stableId = hashToUuid(`${document.id}:${summary.lot_id}:${contentHash}`);
+  const content = [
+    `Lot ID: ${summary.lot_id}`,
+    `Wafer count: ${summary.wafer_count}`,
+    `Average critical dimension: ${formatNumber(summary.avg_critical_dimension, 4)}`,
+    `Average Vth: ${formatNumber(summary.avg_vth, 4)}`,
+    `Average oxide thickness: ${formatNumber(summary.avg_oxide_thickness, 4)}`,
+    `Average yield: ${formatPercent(summary.avg_yield, 2)}`,
+    `Max yield: ${formatPercent(summary.max_yield, 2)}`,
+    `Min yield: ${formatPercent(summary.min_yield, 2)}`,
+    `Analysis period: ${summary.analysis_start ?? "N/A"} ~ ${summary.analysis_end ?? "N/A"}`,
+  ].join("\n");
+
+  return {
+    ...document,
+    id: stableId,
+    title: `Yield Lot Summary ${summary.lot_id}`,
+    source_path: sourcePath,
+    content_hash: contentHash,
+    summary: [
+      `${summary.lot_id} summary`,
+      `avg yield ${formatPercent(summary.avg_yield, 2)}`,
+      `avg CD ${formatNumber(summary.avg_critical_dimension, 4)}`,
+      `avg Vth ${formatNumber(summary.avg_vth, 4)}`,
+      `avg oxide thickness ${formatNumber(summary.avg_oxide_thickness, 4)}`,
+      `max yield ${formatPercent(summary.max_yield, 2)}`,
+      `min yield ${formatPercent(summary.min_yield, 2)}`,
+    ].join(", "),
+    metadata: {
+      ...(document.metadata ?? {}),
+      document_id: summary.lot_id,
+      lot_id: summary.lot_id,
+      yield_grade: summary.yield_grade,
+      wafer_count: summary.wafer_count,
+      avg_critical_dimension: summary.avg_critical_dimension,
+      avg_vth: summary.avg_vth,
+      avg_oxide_thickness: summary.avg_oxide_thickness,
+      avg_yield: summary.avg_yield,
+      max_yield: summary.max_yield,
+      min_yield: summary.min_yield,
+      analysis_start: summary.analysis_start,
+      analysis_end: summary.analysis_end,
+      source_kind: "lot_summary",
+      content,
+    },
+  };
+}
+
+function getVectorDocumentId(document: SyncDocument) {
+  const metadata = document.metadata ?? {};
+  if (typeof metadata.document_id === "string" && metadata.document_id.length > 0) {
+    return metadata.document_id;
+  }
+
+  if (typeof metadata.lot_id === "string" && metadata.lot_id.length > 0) {
+    return metadata.lot_id;
+  }
+
+  return document.id;
+}
+
+async function fetchAllMeasurements(supabase: ReturnType<typeof createClient>) {
+  const pageSize = 1000;
+  const rows: MeasurementRow[] = [];
+
+  while (true) {
+    const { data, error } = await supabase
+      .from("process_measurements")
+      .select("lot_id,wafer_id,measurement_date,critical_dimension,vth,oxide_thickness,yield_value")
+      .order("lot_id", { ascending: true })
+      .order("wafer_id", { ascending: true })
+      .range(rows.length, rows.length + pageSize - 1);
+
+    if (error) throw error;
+
+    const batch = (data ?? []) as MeasurementRow[];
+    if (batch.length === 0) break;
+    rows.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+
+  return rows;
+}
+
+async function embedText(text: string) {
   const apiKey = requiredEnv("GEMINI_API_KEY");
-  const model = Deno.env.get("GEMINI_EMBEDDING_MODEL") ?? "text-embedding-004";
+  const { model, outputDimensionality } = getEmbeddingModelConfig();
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:embedContent?key=${apiKey}`;
 
   const response = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      model: `models/${model}`,
       content: { parts: [{ text }] },
-      taskType,
+      output_dimensionality: outputDimensionality,
     }),
   });
 
@@ -183,7 +460,11 @@ Deno.serve(async (request) => {
     assertSyncSecret(request);
 
     const body = await request.json().catch(() => ({}));
-    const documentId = typeof body.document_id === "string" ? body.document_id : undefined;
+    let documentId = typeof body.document_id === "string" ? body.document_id : undefined;
+    const incomingDocuments = Array.isArray(body.documents) ? body.documents : [];
+    const generateLotVariants = body.generate_lot_variants === true;
+    const lotCount = Number.isFinite(Number(body.lot_count)) ? Math.max(1, Math.min(Number(body.lot_count), 10)) : 10;
+    const lotIds = generateLotVariants ? getLotIds(lotCount, typeof body.lot_prefix === "string" ? body.lot_prefix : "LOT") : [];
     const action = body.action === "delete" ? "delete" : "upsert";
     const reindex = body.reindex === true;
     const limit = Number.isFinite(Number(body.limit)) ? Math.min(Number(body.limit), 100) : 25;
@@ -198,6 +479,30 @@ Deno.serve(async (request) => {
       auth: { persistSession: false },
       },
     );
+
+    if (incomingDocuments.length > 0) {
+      const documentsToUpsert = incomingDocuments.map((document: IncomingYieldDocument) => ({
+        id: document.id ?? undefined,
+        document_type: document.document_type,
+        title: document.title,
+        source_path: document.source_path ?? null,
+        source_uri: document.source_uri ?? null,
+        content_hash: document.content_hash ?? null,
+        summary: document.summary ?? null,
+        metadata: document.metadata ?? {},
+        pinecone_namespace: document.pinecone_namespace ?? namespace,
+      }));
+
+      const { data: upsertedDocuments, error: documentUpsertError } = await supabase
+        .from("yield_documents")
+        .upsert(documentsToUpsert, { onConflict: "source_path,content_hash" })
+        .select("id,document_type,title,source_path,source_uri,summary,metadata,pinecone_namespace,indexed_at");
+
+      if (documentUpsertError) throw documentUpsertError;
+      if (!documentId && upsertedDocuments?.length === 1) {
+        documentId = upsertedDocuments[0].id;
+      }
+    }
 
     if (action === "delete") {
       if (!documentId) return jsonResponse({ error: "document_id is required for delete action" }, 400);
@@ -230,10 +535,7 @@ Deno.serve(async (request) => {
 
         await supabase
           .from("yield_documents")
-          .update({
-            indexed_at: null,
-            pinecone_namespace: namespace,
-          })
+          .delete()
           .eq("id", documentId);
 
         return jsonResponse({ namespace, deletedDocuments: [{ documentId }] });
@@ -257,15 +559,51 @@ Deno.serve(async (request) => {
       .limit(limit);
 
     if (documentId) query = query.eq("id", documentId);
+    if (incomingDocuments.length > 0 && !documentId) {
+      const documentIds = incomingDocuments
+        .map((document: IncomingYieldDocument) => document.id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+      if (documentIds.length > 0) {
+        query = query.in("id", documentIds);
+      }
+    }
     if (!reindex && !documentId) query = query.is("indexed_at", null);
 
     const { data: documents, error } = await query;
     if (error) throw error;
 
+    const sourceDocuments = (documents ?? []) as YieldDocument[];
+    let documentsToProcess: SyncDocument[] = sourceDocuments;
+
+    if (generateLotVariants) {
+      const measurementRows = await fetchAllMeasurements(supabase);
+      const lotSummaries = shuffle(buildLotSummaries(measurementRows)).slice(0, lotIds.length);
+      const seedDocument =
+        sourceDocuments.find((document) => document.source_path === "yield.pdf")
+        ?? sourceDocuments.find((document) => document.content_hash === "yield-pdf-v1")
+        ?? sourceDocuments.find((document) => document.document_type === "yield_report" && document.source_path !== "connectivity-test.txt")
+        ?? sourceDocuments.find((document) => document.document_type === "yield_report")
+        ?? sourceDocuments[0];
+
+      documentsToProcess = lotSummaries.length > 0 && seedDocument
+        ? lotSummaries.map((summary, index) => buildLotSummaryDocument(seedDocument, summary, index))
+        : sourceDocuments.map((document, index) => buildSyntheticLotDocument(document, lotIds[index] ?? `LOT_${String(index + 1).padStart(4, "0")}`, index));
+    }
+
+    if (generateLotVariants && documentsToProcess.length > 0) {
+      const { data: persistedDocuments, error: persistError } = await supabase
+        .from("yield_documents")
+        .upsert(documentsToProcess, { onConflict: "source_path,content_hash" })
+        .select("id,document_type,title,source_path,source_uri,summary,metadata,pinecone_namespace,indexed_at,content_hash");
+
+      if (persistError) throw persistError;
+      documentsToProcess = (persistedDocuments ?? []) as SyncDocument[];
+    }
+
     const indexedDocuments = [];
     const skippedDocuments = [];
 
-    for (const document of (documents ?? []) as YieldDocument[]) {
+    for (const document of documentsToProcess) {
       const text = getDocumentText(document);
       const chunks = chunkText(text);
 
@@ -292,8 +630,10 @@ Deno.serve(async (request) => {
       if (jobError) throw jobError;
 
       try {
+        const vectorDocumentId = getVectorDocumentId(document);
+
         if (document.indexed_at || reindex) {
-          await deletePineconeDocument(document.id, namespace);
+          await deletePineconeDocument(vectorDocumentId, namespace);
         }
 
         const metadata = document.metadata ?? {};
@@ -312,25 +652,27 @@ Deno.serve(async (request) => {
         const vectors: PineconeVector[] = [];
         for (let index = 0; index < chunks.length; index += 1) {
           const chunk = chunks[index];
-          const values = await embedText(chunk, "RETRIEVAL_DOCUMENT");
-          vectors.push({
-            id: `yield_document:${document.id}:chunk:${index}`,
-            values,
-            metadata: {
-              document_id: document.id,
-              document_type: document.document_type,
-              title: document.title,
+          const values = await embedText(chunk);
+        vectors.push({
+          id: `yield_document:${vectorDocumentId}:chunk:${index}`,
+          values,
+          metadata: {
+            document_id: vectorDocumentId,
+            document_type: document.document_type,
+            title: document.title,
+            ...compactMetadata({
               source_path: document.source_path,
               source_uri: document.source_uri,
               lot_id: lotId,
               yield_grade: yieldGrade,
               related_process_variables: relatedProcessVariables,
-              process_area: metadata.process_area ?? null,
-              defect_pattern: metadata.defect_pattern ?? null,
-              chunk_index: index,
-              chunk_text: chunk,
-            },
-          });
+              process_area: metadata.process_area,
+              defect_pattern: metadata.defect_pattern,
+            }),
+            chunk_index: index,
+            chunk_text: chunk,
+          },
+        });
         }
 
         await upsertPineconeVectors(vectors, namespace);
@@ -369,9 +711,11 @@ Deno.serve(async (request) => {
 
     return jsonResponse({
       namespace,
-      selectedDocuments: documents?.length ?? 0,
+      selectedDocuments: documentsToProcess.length,
       indexedDocuments,
       skippedDocuments,
+      generateLotVariants,
+      lotCount: generateLotVariants ? documentsToProcess.length : 0,
     });
   } catch (error) {
     if (error instanceof Response) return error;
