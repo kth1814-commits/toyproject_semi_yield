@@ -154,33 +154,52 @@ function normalizeLotId(value: string | number) {
   return `LOT_${String(Math.floor(numeric)).padStart(4, "0")}`;
 }
 
+function buildLotIdsBetween(startValue: string | number, endValue: string | number) {
+  const start = Number.parseInt(String(startValue), 10);
+  const end = Number.parseInt(String(endValue), 10);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return [];
+
+  const min = Math.min(start, end);
+  const max = Math.max(start, end);
+  const lotIds: string[] = [];
+
+  for (let value = min; value <= max; value += 1) {
+    const lotId = normalizeLotId(value);
+    if (lotId) lotIds.push(lotId);
+  }
+
+  return lotIds;
+}
+
+function extractLotRangeIds(question: string) {
+  if (!/LOT|로트|lot/i.test(question)) return [];
+
+  const rangePattern =
+    /(?:LOT[_\s-]?|로트\s*|lot\s*)?(\d{1,4})\s*(?:부터|from|\s*[~\-–—]\s*|\s*to\s*|\s*through\s*)(?:LOT[_\s-]?|로트\s*|lot\s*)?(\d{1,4})\s*(?:까지)?/i;
+  const match = question.match(rangePattern);
+  if (!match) return [];
+
+  return buildLotIdsBetween(match[1], match[2]);
+}
+
 function extractLotScope(question: string, provided?: string): LotScope {
   if (provided) {
     const lotId = provided.toUpperCase();
     return { lotIds: [lotId], primaryLotId: lotId, scopeLabel: `${lotId} 기준` };
   }
 
-  const explicitMatches = [...question.matchAll(/LOT[_\s-]?(\d{1,4})/gi)]
-    .map((match) => normalizeLotId(match[1]))
-    .filter((value): value is string => Boolean(value));
-
-  const rangeMatch = question.match(/(?:LOT[_\s-]?|로트\s*|lot\s*)(\d{1,4})\s*[~\-–]\s*(\d{1,4})/i);
-  if (rangeMatch) {
-    const start = Number.parseInt(rangeMatch[1], 10);
-    const end = Number.parseInt(rangeMatch[2], 10);
-    const min = Math.min(start, end);
-    const max = Math.max(start, end);
-    const lotIds: string[] = [];
-    for (let value = min; value <= max; value += 1) {
-      const lotId = normalizeLotId(value);
-      if (lotId) lotIds.push(lotId);
-    }
+  const rangeLotIds = extractLotRangeIds(question);
+  if (rangeLotIds.length > 0) {
     return {
-      lotIds,
-      primaryLotId: lotIds[0],
-      scopeLabel: lotIds.length > 1 ? `${lotIds[0]}~${lotIds[lotIds.length - 1]} 기준` : `${lotIds[0]} 기준`,
+      lotIds: rangeLotIds,
+      primaryLotId: rangeLotIds[0],
+      scopeLabel: rangeLotIds.length > 1 ? `${rangeLotIds[0]}~${rangeLotIds[rangeLotIds.length - 1]} 기준` : `${rangeLotIds[0]} 기준`,
     };
   }
+
+  const explicitMatches = [...question.matchAll(/(?:LOT[_\s-]?|로트\s*|lot\s*)(\d{1,4})/gi)]
+    .map((match) => normalizeLotId(match[1]))
+    .filter((value): value is string => Boolean(value));
 
   const uniqueLotIds = [...new Set(explicitMatches)];
   if (uniqueLotIds.length > 0) {

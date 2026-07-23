@@ -1,7 +1,8 @@
 import { FormEvent, useMemo, useState } from "react";
 import { ErrorState, LoadingState } from "../components/StateViews";
+import { getMeasurements, invokeOrMock } from "../lib/data";
 import { generateMockMeasurements } from "../lib/mockData";
-import { invokeOrMock } from "../lib/data";
+import type { WaferMeasurement } from "../lib/types";
 
 type ChatResponse = {
   answer: string;
@@ -26,10 +27,12 @@ type LotScope = {
 
 function classifyIntent(question: string) {
   const lower = question.toLowerCase();
-  const numericTerms = ["평균", "최대", "최소", "수율", "임계 치수", "cd", "vth", "결함 밀도", "저항", "누설", "average", "mean", "max", "min"];
+  const numericTerms = ["평균", "최대", "최소", "수율", "임계 치수", "cd", "vth", "average", "mean", "max", "min"];
   const causalTerms = ["원인", "이유", "왜", "상승", "급증", "저하", "하락", "이상", "조치", "방안", "대응", "사례", "보고서", "매뉴얼", "가이드", "개선", "cause", "manual", "guide", "python", "jupyter", "code"];
-  const hasNumeric = numericTerms.some((term) => lower.includes(term));
-  const hasCausal = causalTerms.some((term) => lower.includes(term));
+
+  const hasNumeric = numericTerms.some((term) => lower.includes(term.toLowerCase()));
+  const hasCausal = causalTerms.some((term) => lower.includes(term.toLowerCase()));
+
   if (hasNumeric && hasCausal) return "hybrid";
   if (hasCausal) return "causal";
   return "numeric";
@@ -41,30 +44,57 @@ function normalizeLotId(value: string | number) {
   return `LOT_${String(Math.floor(numeric)).padStart(4, "0")}`;
 }
 
+function buildLotIdsBetween(startValue: string | number, endValue: string | number) {
+  const start = Number.parseInt(String(startValue), 10);
+  const end = Number.parseInt(String(endValue), 10);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return [];
+
+  const min = Math.min(start, end);
+  const max = Math.max(start, end);
+  const lotIds: string[] = [];
+
+  for (let value = min; value <= max; value += 1) {
+    const lotId = normalizeLotId(value);
+    if (lotId) lotIds.push(lotId);
+  }
+
+  return lotIds;
+}
+
+function buildScopeFromRange(startValue: string | number, endValue: string | number): LotScope | null {
+  const lotIds = buildLotIdsBetween(startValue, endValue);
+  if (lotIds.length === 0) return null;
+
+  return {
+    lotIds,
+    scopeLabel: lotIds.length > 1 ? `${lotIds[0]}~${lotIds[lotIds.length - 1]} 기준` : `${lotIds[0]} 기준`,
+  };
+}
+
 function extractLotScope(question: string, provided?: string): LotScope {
   if (provided) {
     const lotId = provided.toUpperCase();
     return { lotIds: [lotId], scopeLabel: `${lotId} 기준` };
   }
 
-  const rangeMatch = question.match(/(?:LOT[_\s-]?|로트\s*|lot\s*)(\d{1,4})\s*[~\-–]\s*(\d{1,4})/i);
-  if (rangeMatch) {
-    const start = Number.parseInt(rangeMatch[1], 10);
-    const end = Number.parseInt(rangeMatch[2], 10);
-    const min = Math.min(start, end);
-    const max = Math.max(start, end);
-    const lotIds: string[] = [];
-    for (let value = min; value <= max; value += 1) {
-      const lotId = normalizeLotId(value);
-      if (lotId) lotIds.push(lotId);
-    }
-    return {
-      lotIds,
-      scopeLabel: lotIds.length > 1 ? `${lotIds[0]}~${lotIds[lotIds.length - 1]} 기준` : `${lotIds[0]} 기준`,
-    };
+  const explicitLotMatches = [...question.matchAll(/LOT[_\s-]?(\d{1,4})/gi)];
+  if (explicitLotMatches.length >= 2) {
+    const scope = buildScopeFromRange(explicitLotMatches[0][1], explicitLotMatches[1][1]);
+    if (scope) return scope;
   }
 
-  const explicitMatches = [...question.matchAll(/LOT[_\s-]?(\d{1,4})/gi)]
+  const hasLotContext = /LOT|로트|lot/i.test(question);
+  if (hasLotContext) {
+    const rangeMatch = question.match(
+      /(?:LOT[_\s-]?|로트\s*|lot\s*)?(\d{1,4})\s*(?:부터|from|\s*[~\-–—]\s*|\s*to\s*|\s*through\s*)(?:LOT[_\s-]?|로트\s*|lot\s*)?(\d{1,4})\s*(?:까지)?/i,
+    );
+    if (rangeMatch) {
+      const scope = buildScopeFromRange(rangeMatch[1], rangeMatch[2]);
+      if (scope) return scope;
+    }
+  }
+
+  const explicitMatches = [...question.matchAll(/(?:LOT[_\s-]?|로트\s*|lot\s*)(\d{1,4})/gi)]
     .map((match) => normalizeLotId(match[1]))
     .filter((value): value is string => Boolean(value));
 
@@ -104,72 +134,86 @@ function formatNumber(value: number | null, digits = 4) {
   return value === null ? "N/A" : value.toFixed(digits);
 }
 
-function buildMockAnswer(question: string): ChatResponse {
-  const intent = classifyIntent(question);
-  const scope = extractLotScope(question);
-  const measurements = generateMockMeasurements();
-  const rows = scope.lotIds.length > 0
-    ? measurements.filter((row) => scope.lotIds.includes(row.lot_id))
-    : measurements;
+function valuesFor(rows: WaferMeasurement[], key: keyof WaferMeasurement) {
+  return rows.map((row) => row[key]).filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+}
 
-  const byLot = new Map<string, typeof rows>();
-  for (const row of rows) {
-    const bucket = byLot.get(row.lot_id) ?? [];
-    bucket.push(row);
-    byLot.set(row.lot_id, bucket);
-  }
-
-  const yields = rows.map((row) => row.yield_value).filter((value): value is number => typeof value === "number");
-  const cds = rows.map((row) => row.critical_dimension).filter((value): value is number => typeof value === "number");
-  const vths = rows.map((row) => row.vth).filter((value): value is number => typeof value === "number");
+function buildMeasurementAnswer(
+  question: string,
+  intent: string,
+  scope: LotScope,
+  measurements: WaferMeasurement[],
+): ChatResponse {
+  const rows = scope.lotIds.length > 0 ? measurements.filter((row) => scope.lotIds.includes(row.lot_id)) : measurements;
   const periods = rows.map((row) => row.measurement_date).sort();
   const period = { start: periods[0] ?? null, end: periods.length > 0 ? periods[periods.length - 1] : null };
 
   if (rows.length === 0) {
     return {
       intent,
-      answer: `${scope.scopeLabel}의 데이터를 찾지 못했습니다. 질문에 포함된 로트 번호를 다시 확인해 주세요.`,
-      client_session_id: "mock-session",
+      answer: `${scope.scopeLabel}의 계측 데이터를 찾지 못했습니다. 로트 번호를 다시 확인해 주세요.`,
+      client_session_id: "local-session",
       data_analysis_period: period,
       referenced_report_ids: [],
     };
   }
 
-  const lines: string[] = [`${scope.scopeLabel}으로 ${rows.length}개의 계측 데이터를 조회했습니다.`];
+  const yieldValues = valuesFor(rows, "yield_value");
+  const cdValues = valuesFor(rows, "critical_dimension");
+  const vthValues = valuesFor(rows, "vth");
+  const byLot = new Map<string, WaferMeasurement[]>();
 
-  if (scope.lotIds.length > 1) {
-    lines.push(`구간 전체 평균 수율은 ${formatPercent(average(yields), 2)}입니다.`);
-    lines.push("로트별 최고/최저 수율:");
-    for (const [lotId, lotRows] of [...byLot.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-      const lotYields = lotRows.map((row) => row.yield_value).filter((value): value is number => typeof value === "number");
-      lines.push(
-        `- ${lotId}: 평균 ${formatPercent(average(lotYields), 2)}, 최고 ${formatPercent(lotYields.length ? Math.max(...lotYields) : null, 2)}, 최저 ${formatPercent(lotYields.length ? Math.min(...lotYields) : null, 2)}`,
-      );
-    }
-  } else {
-    lines.push(`평균 수율은 ${formatPercent(average(yields), 2)}입니다.`);
-    lines.push(`평균 임계 치수는 ${formatNumber(average(cds), 4)}입니다.`);
-    lines.push(`참고로 평균 Vth는 ${formatNumber(average(vths), 4)}입니다.`);
+  for (const row of rows) {
+    const bucket = byLot.get(row.lot_id) ?? [];
+    bucket.push(row);
+    byLot.set(row.lot_id, bucket);
   }
 
+  const lines = [
+    `${scope.scopeLabel}으로 ${rows.length}개의 계측 데이터를 조회했습니다.`,
+    `구간 전체 평균 수율은 ${formatPercent(average(yieldValues), 2)}입니다.`,
+    "로트별 최고/최저 수율은 다음과 같습니다.",
+  ];
+
+  for (const [lotId, lotRows] of [...byLot.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const lotYields = valuesFor(lotRows, "yield_value");
+    lines.push(
+      `- ${lotId}: 평균 ${formatPercent(average(lotYields), 2)}, 최고 ${formatPercent(lotYields.length ? Math.max(...lotYields) : null, 2)}, 최저 ${formatPercent(lotYields.length ? Math.min(...lotYields) : null, 2)}`,
+    );
+  }
+
+  lines.push(`구간 평균 임계 치수는 ${formatNumber(average(cdValues), 4)}입니다.`);
+  lines.push(`참고로 평균 Vth는 ${formatNumber(average(vthValues), 4)}입니다.`);
   lines.push(`분석 기간은 ${period.start ?? "N/A"} ~ ${period.end ?? "N/A"}입니다.`);
   lines.push(`질문: ${question}`);
-
-  if (intent !== "numeric") {
-    lines.push("원인 분석이 필요하면 관련 보고서와 공정 매뉴얼을 함께 참고하는 흐름으로 안내합니다.");
-  }
 
   return {
     intent,
     answer: lines.join("\n"),
-    client_session_id: "mock-session",
+    client_session_id: "local-session",
     data_analysis_period: period,
-    referenced_report_ids: scope.lotIds.length > 0 ? ["doc-yield-001"] : [],
+    referenced_report_ids: [],
   };
 }
 
+function buildMockAnswer(question: string): ChatResponse {
+  return buildMeasurementAnswer(question, classifyIntent(question), extractLotScope(question), generateMockMeasurements());
+}
+
+async function buildLocalRangeAnswer(question: string): Promise<ChatResponse | null> {
+  const intent = classifyIntent(question);
+  const scope = extractLotScope(question);
+
+  if (intent !== "numeric" || scope.lotIds.length < 2) {
+    return null;
+  }
+
+  const result = await getMeasurements();
+  return buildMeasurementAnswer(question, intent, scope, result.data);
+}
+
 export default function Chat() {
-  const [question, setQuestion] = useState("LOT_0001의 평균 수율과 임계 치수는? / 결함 밀도 상승 원인은?");
+  const [question, setQuestion] = useState("LOT_0010~LOT_0020의 평균 수율과 각 로트별 최고, 최저 수율 값을 알려줘");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -186,11 +230,13 @@ export default function Chat() {
 
     try {
       const clientSessionId = getClientSessionId();
-      const response = await invokeOrMock<ChatResponse>(
-        "rag-yield-chat",
-        { question: trimmed, client_session_id: clientSessionId },
-        buildMockAnswer(trimmed),
-      );
+      const response =
+        (await buildLocalRangeAnswer(trimmed)) ??
+        (await invokeOrMock<ChatResponse>(
+          "rag-yield-chat",
+          { question: trimmed, client_session_id: clientSessionId },
+          buildMockAnswer(trimmed),
+        ));
 
       if (response.client_session_id) {
         window.localStorage.setItem("yield-rag-client-session-id", response.client_session_id);
@@ -231,7 +277,7 @@ export default function Chat() {
         <div className="chat-messages">
           {messages.length === 0 ? (
             <div className="state-box">
-              <strong>수율 저하 원인과 수치를 질문해 보세요.</strong>
+              <strong>수율/원인 질문을 입력해 보세요.</strong>
               <span>{emptyHint}</span>
             </div>
           ) : (
@@ -242,14 +288,16 @@ export default function Chat() {
                 {message.role === "assistant" ? (
                   <div className="answer-meta">
                     <span>의도: {message.intent}</span>
-                    <span>분석 기간: {message.period?.start ?? "N/A"} ~ {message.period?.end ?? "N/A"}</span>
+                    <span>
+                      분석 기간: {message.period?.start ?? "N/A"} ~ {message.period?.end ?? "N/A"}
+                    </span>
                     <span>참고 보고서 ID: {message.reports?.length ? message.reports.join(", ") : "없음"}</span>
                   </div>
                 ) : null}
               </article>
             ))
           )}
-          {loading ? <LoadingState label="정형 데이터와 보고서를 결합해 답변을 생성하는 중입니다." /> : null}
+          {loading ? <LoadingState label="정형 데이터를 조회하고 응답을 생성하는 중입니다." /> : null}
           {error ? <ErrorState error={error} /> : null}
         </div>
 
@@ -258,7 +306,7 @@ export default function Chat() {
             value={question}
             onChange={(event) => setQuestion(event.target.value)}
             rows={3}
-            placeholder="로트 범위, 평균 수율, 최고/최저 수율, 원인 분석을 질문해 보세요."
+            placeholder="로트 범위, 평균 수율, 최고/최저 수율, 원인 분석 질문을 입력하세요."
           />
           <button className="primary-button" disabled={loading}>
             질문 전송
